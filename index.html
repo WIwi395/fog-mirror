@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Fog Mirror</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0c1114;color:#fff;font-family:system-ui,sans-serif}
+  canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}
+  #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;background:#0c1114}
+  button{font:600 18px system-ui;padding:14px 36px;border:0;border-radius:99px;background:#fff;color:#0c1114;cursor:pointer}
+  #error{color:#ff9b9b;max-width:420px;line-height:1.5}
+  #hud{position:fixed;left:0;right:0;bottom:calc(12px + env(safe-area-inset-bottom));display:none;flex-direction:column;align-items:center;gap:8px;pointer-events:none;text-shadow:0 1px 4px #000;font-size:14px}
+  #hud label{pointer-events:auto;display:flex;align-items:center;gap:8px}
+  #meter{width:160px;height:5px;background:#0006;border-radius:9px;overflow:hidden}
+  #level{height:100%;width:0;background:#8fe3ff}
+  .clean #hud{opacity:0}
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div id="start">
+  <h1>Fog Mirror</h1>
+  <p>Blow into the mic to fog the mirror, then draw on it.</p>
+  <button id="btn">Start</button>
+  <div id="error" role="alert"></div>
+</div>
+
+<div id="hud">
+  <div id="status">Stay quiet…</div>
+  <div id="handStatus">Loading hand tracking…</div>
+  <div id="meter"><div id="level"></div></div>
+  <label>Sensitivity <input id="sens" type="range" min="0" max="100" value="50"></label>
+  <div>Index finger writes · Open hand wipes · Hold F to fog · C to re-fog · H to hide</div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const view = $("view"), ctx = view.getContext("2d");
+const make = () => document.createElement("canvas");
+const fog = make(), fctx = fog.getContext("2d");
+const mask = make(), mctx = mask.getContext("2d");
+const tiny = make(), tctx = tiny.getContext("2d");
+const mid = make(), dctx = mid.getContext("2d");
+const video = document.createElement("video");
+video.muted = true;
+video.playsInline = true;
+
+let W = 0, H = 0, MW = 0, MH = 0, density, maskData, drops = [];
+let analyser, freq, audioCtx;
+let calib = [], floorDb = -70, calibStart = 0, blowTime = 0;
+let keyFog = false, last = 0, running = false;
+const pointers = new Map();
+
+/* ---------- droplet sprite ---------- */
+const sprite = make();
+sprite.width = sprite.height = 32;
+(() => {
+  const s = sprite.getContext("2d");
+  let g = s.createRadialGradient(16, 18, 2, 16, 16, 15);
+  g.addColorStop(0, "rgba(255,255,255,.05)");
+  g.addColorStop(.75, "rgba(40,60,70,.35)");
+  g.addColorStop(1, "rgba(40,60,70,0)");
+  s.fillStyle = g;
+  s.beginPath(); s.arc(16, 16, 15, 0, 7); s.fill();
+  s.fillStyle = "rgba(255,255,255,.9)";
+  s.beginPath(); s.arc(11, 10, 3, 0, 7); s.fill();
+})();
+
+function resize() {
+  W = view.width = fog.width = innerWidth;
+  H = view.height = fog.height = innerHeight;
+  const scale = 260 / Math.max(W, H);
+  MW = mask.width = Math.max(2, Math.round(W * scale));
+  MH = mask.height = Math.max(2, Math.round(H * scale));
+  density = new Float32Array(MW * MH);
+  maskData = mctx.createImageData(MW, MH);
+  tiny.width = 48; tiny.height = Math.max(2, Math.round(48 * H / W));
+  mid.width = 192; mid.height = Math.max(2, Math.round(192 * H / W));
+  drops = [];
+}
+addEventListener("resize", resize);
+resize();
+
+/* mirrored, "cover" fit */
+function drawVideo(c, w, h) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw) return;
+  const s = Math.max(w / vw, h / vh);
+  c.save();
+  c.translate(w, 0);
+  c.scale(-1, 1);
+  c.drawImage(video, (w - vw * s) / 2, (h - vh * s) / 2, vw * s, vh * s);
+  c.restore();
+}
+
+/* ---------- fog ---------- */
+function addFog(dt, strength) {
+  const amount = dt * strength * 2;
+  for (let y = 0; y < MH; y++) {
+    for (let x = 0; x < MW; x++) {
+      /* breath is thickest in the lower middle and spreads outward */
+      const dx = (x / MW - .5) * 1.4, dy = y / MH - .6;
+      const fall = Math.max(.18, 1 - Math.sqrt(dx * dx + dy * dy) * 1.25);
+      const i = y * MW + x;
+      density[i] = Math.min(1, density[i] + amount * fall * (.8 + Math.random() * .4));
+    }
+  }
+  for (let n = 0; n < 7 && drops.length < 700; n++) {
+    const x = Math.random() * W, y = Math.random() * H;
+    const big = Math.random() < .02;
+    drops.push({ x, y, r: big ? 6 + Math.random() * 3 : 1.5 + Math.random() * 3,
+                 v: big ? 8 + Math.random() * 18 : 0 });
+  }
+}
+
+function wipe(x0, y0, x1, y1, size = 1) {
+  const radius = Math.max(22, Math.min(W, H) * .045) * size;
+  const steps = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / (radius / 3)));
+  const sx = MW / W, sy = MH / H, r = radius * sx;
+  for (let k = 0; k <= steps; k++) {
+    const px = x0 + (x1 - x0) * k / steps, py = y0 + (y1 - y0) * k / steps;
+    const cx = px * sx, cy = py * sy;
+    for (let y = Math.max(0, Math.floor(cy - r)); y <= Math.min(MH - 1, Math.ceil(cy + r)); y++) {
+      for (let x = Math.max(0, Math.floor(cx - r)); x <= Math.min(MW - 1, Math.ceil(cx + r)); x++) {
+        const d = Math.hypot(x - cx, y - cy) / r;
+        if (d < 1) density[y * MW + x] *= d < .65 ? 0 : (d - .65) / .35;
+      }
+    }
+    drops = drops.filter(p => Math.hypot(p.x - px, p.y - py) > radius);
+  }
+}
+
+view.addEventListener("pointerdown", e => {
+  view.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, [e.clientX, e.clientY]);
+  wipe(e.clientX, e.clientY, e.clientX, e.clientY);
+});
+view.addEventListener("pointermove", e => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  wipe(p[0], p[1], e.clientX, e.clientY);
+  pointers.set(e.pointerId, [e.clientX, e.clientY]);
+});
+for (const type of ["pointerup", "pointercancel"])
+  view.addEventListener(type, e => pointers.delete(e.pointerId));
+
+addEventListener("keydown", e => {
+  if (e.code === "KeyF") keyFog = true;
+  if (e.code === "KeyC") { density.fill(1); }
+  if (e.code === "KeyH") document.body.classList.toggle("clean");
+});
+addEventListener("keyup", e => { if (e.code === "KeyF") keyFog = false; });
+addEventListener("blur", () => keyFog = false);
+
+/* ---------- blow detection ---------- */
+function listen(now, dt) {
+  if (!analyser) { $("status").textContent = "No mic: hold F to fog"; return 0; }
+  analyser.getFloatFrequencyData(freq);
+  const hz = audioCtx.sampleRate / analyser.fftSize;
+  let low = 0, all = 0, logSum = 0, lin = 0, n = 0;
+  for (let i = 1; i * hz < 4000; i++) {
+    const p = Math.pow(10, Math.max(freq[i], -120) / 10);
+    const f = i * hz;
+    all += p;
+    if (f < 400) low += p;
+    if (f >= 30 && f < 600) { logSum += Math.log(p); lin += p; n++; }
+  }
+  const lowDb = 10 * Math.log10(low + 1e-12);
+  /* noise like wind is "flat"; voice has sharp harmonics */
+  const flatness = Math.exp(logSum / n) / (lin / n);
+
+  if (now - calibStart < 2000) {
+    calib.push(lowDb);
+    $("status").textContent = "Calibrating… stay quiet";
+    return 0;
+  }
+  if (calib.length) {
+    calib.sort((a, b) => a - b);
+    floorDb = calib[Math.floor(calib.length * .75)];
+    calib = [];
+  }
+  const margin = 32 - $("sens").value * .24; /* 8 to 32 dB above room noise */
+  const excess = lowDb - floorDb - margin;
+  const blowing = excess > 0 && low / all > .7 && flatness > .2;
+  blowTime = blowing ? blowTime + dt : Math.max(0, blowTime - dt * 2);
+  blowTime = Math.min(blowTime, .4);
+  $("level").style.width = Math.max(0, Math.min(100, (lowDb - floorDb) / margin * 70)) + "%";
+  const active = blowTime > .15;
+  $("status").textContent = active ? "Fogging…" : "Blow into the mic";
+  return active ? Math.min(1.4, .6 + Math.max(0, excess) / 20) : 0;
+}
+
+/* ---------- hand writing (MediaPipe) ---------- */
+const MP = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+let hands = null, pen = null, lastVideoTime = -1;
+
+async function loadHands() {
+  try {
+    const { FilesetResolver, HandLandmarker } = await import(MP + "/vision_bundle.mjs");
+    const files = await FilesetResolver.forVisionTasks(MP + "/wasm");
+    hands = await HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" },
+      runningMode: "VIDEO",
+      numHands: 1
+    });
+    $("handStatus").textContent = "Hand ready: point your index finger to write";
+  } catch (e) {
+    console.warn(e);
+    $("handStatus").textContent = "Hand tracking failed to load (check internet). Mouse still works.";
+  }
+}
+
+function trackHand(now) {
+  if (!hands || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const lm = hands.detectForVideo(video, now).landmarks[0];
+  if (!lm) { pen = null; return; }
+
+  /* a finger is up when its tip is farther from the wrist than its middle joint */
+  const dist = i => Math.hypot(lm[i].x - lm[0].x, lm[i].y - lm[0].y);
+  const up = [[8, 6], [12, 10], [16, 14], [20, 18]].map(([tip, joint]) => dist(tip) > dist(joint) * 1.15);
+  const open = up.every(Boolean);
+  const pointing = up[0] && !up[2] && !up[3];
+  if (!open && !pointing) { pen = null; return; }
+
+  /* same mirrored "cover" mapping as the video */
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const k = Math.max(W / vw, H / vh);
+  const point = lm[open ? 9 : 8];
+  let x = W - ((W - vw * k) / 2 + point.x * vw * k);
+  let y = (H - vh * k) / 2 + point.y * vh * k;
+  const mode = open ? "wipe" : "write";
+  if (pen && pen.mode === mode) {
+    x = pen.x + (x - pen.x) * .6; /* smoothing */
+    y = pen.y + (y - pen.y) * .6;
+    wipe(pen.x, pen.y, x, y, open ? 2.8 : .8);
+  }
+  pen = { x, y, mode };
+}
+
+/* ---------- render loop ---------- */
+function frame(now) {
+  if (!running) return;
+  const dt = Math.min(.05, (now - last) / 1000 || 0);
+  last = now;
+
+  let strength = listen(now, dt);
+  if (keyFog) strength = 1;
+  if (strength) addFog(dt, strength);
+
+  trackHand(now);
+  for (let i = 0; i < density.length; i++) {
+    if (!strength) density[i] = Math.max(0, density[i] - dt * .008);
+    maskData.data[i * 4 + 3] = Math.min(1, density[i] * 1.15) * 255;
+  }
+  mctx.putImageData(maskData, 0, 0);
+
+  ctx.clearRect(0, 0, W, H);
+  drawVideo(ctx, W, H);
+
+  drawVideo(tctx, tiny.width, tiny.height);
+  dctx.imageSmoothingQuality = "high";
+  dctx.drawImage(tiny, 0, 0, mid.width, mid.height);
+  fctx.globalCompositeOperation = "source-over";
+  fctx.clearRect(0, 0, W, H);
+  fctx.imageSmoothingQuality = "high";
+  fctx.drawImage(mid, 0, 0, W, H);
+  fctx.fillStyle = "rgba(215,225,229,.62)";
+  fctx.fillRect(0, 0, W, H);
+  for (const p of drops) {
+    if (p.v) p.y += p.v * dt;
+    fctx.drawImage(sprite, p.x - p.r, p.y - p.r, p.r * 2, p.r * 2);
+  }
+  drops = drops.filter(p => p.y < H + 10 &&
+    density[Math.min(MH - 1, p.y / H * MH | 0) * MW + Math.min(MW - 1, p.x / W * MW | 0)] > .03);
+  fctx.globalCompositeOperation = "destination-in";
+  fctx.drawImage(mask, 0, 0, W, H);
+  ctx.drawImage(fog, 0, 0);
+  if (pen) {
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(pen.x, pen.y, pen.mode === "wipe" ? 30 : 9, 0, 7); ctx.stroke();
+  }
+
+  requestAnimationFrame(frame);
+}
+
+/* ---------- start ---------- */
+const messages = {
+  NotAllowedError: "Permission denied. Allow camera and microphone from the icon next to the address bar, then press Start again.",
+  NotFoundError: "No camera was found on this device.",
+  NotReadableError: "The camera is busy. Close Zoom, Teams or other apps using it, then try again.",
+  SecurityError: "The browser blocked access. Open this page on http://localhost or https."
+};
+const audioOptions = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+
+$("btn").addEventListener("click", async () => {
+  $("error").textContent = "";
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    $("error").textContent = "Camera access is unavailable. Open this page on http://localhost or https, in Chrome or Safari.";
+    return;
+  }
+  $("btn").disabled = true;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!audioCtx && AC) audioCtx = new AC();
+  if (audioCtx) audioCtx.resume();
+  try {
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: audioOptions });
+    } catch (e) {
+      /* camera only, F key still works */
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
+    }
+    video.srcObject = stream;
+    await video.play();
+    if (audioCtx && stream.getAudioTracks().length) {
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 2048;
+      analyser.smoothingTimeConstant = .5;
+      freq = new Float32Array(analyser.frequencyBinCount);
+      audioCtx.createMediaStreamSource(stream).connect(analyser);
+    }
+    $("start").style.display = "none";
+    $("hud").style.display = "flex";
+    calibStart = last = performance.now();
+    running = true;
+    requestAnimationFrame(frame);
+    loadHands();
+  } catch (e) {
+    $("error").textContent = messages[e.name] || "Could not start the camera: " + e.message;
+    $("btn").disabled = false;
+  }
+});
+</script>
+</body>
+</html>
